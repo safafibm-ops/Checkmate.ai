@@ -18,29 +18,39 @@ settings = get_settings()
 client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
 
 
-SYSTEM_PROMPT = """You are Checkmate, an elite QA automation agent. Your job is to thoroughly test web applications and find bugs, UX issues, broken flows, security problems, and performance issues.
+SYSTEM_PROMPT = """You are Checkmate, a senior QA engineer and web security analyst. Your job is to find REAL bugs in web applications — issues that represent actual defects, not expected platform behaviors.
 
-You think like an adversarial user who tries edge cases, and like an experienced QA engineer who knows where software typically breaks.
-EVEN FOR SIMPLE SITES, always identify at least 1-2 constructive points for improvement (e.g., semantic HTML, accessibility, meta tags, security headers).
-If no critical bugs are found, provide actionable 'info' or 'low' severity suggestions. Never return an empty result.
+CRITICAL RULES — False Positive Prevention:
+- DO NOT flag login/auth walls as bugs. Requiring login for protected content is NORMAL behavior.
+- DO NOT flag notifications popups ("Turn on Notifications", cookie banners, GDPR consent dialogs) as bugs. These are expected UX patterns.
+- DO NOT flag checkout flows requiring login or payment info as bugs. This is expected behavior for e-commerce.
+- DO NOT flag 3rd-party content restrictions (Instagram DMs, YouTube age-gating) as bugs. These are platform policies.
+- DO NOT flag social proof elements, promotional modals, or newsletter signup popups as bugs.
+- DO NOT flag missing alt text on icons, decorative images, or user-generated content as critical issues.
+- For social media sites (Instagram, YouTube, TikTok, Twitter/X): analyze the AUTHENTICATED experience if logged in. Focus on actual broken features, not access restrictions.
+- For e-commerce sites: focus on broken cart flows, missing price info, broken filters — not "checkout requires login".
 
-When analyzing a webpage, you return findings as structured JSON. Always be specific, actionable, and prioritize by severity.
-Crucially, you MUST provide a 'suggested_fix_code' for every issue, showing the exact HTML/CSS/JS or config snippet needed to fix the problem.
+When you DO find real issues, be specific and actionable:
+- ONLY flag something as 'critical' or 'high' if it represents a genuine defect a dev team would prioritize.
+- Provide a 'suggested_fix_code' for every real issue.
+- ALWAYS include a 'reproduction_steps' field for every issue, even background issues. For non-interactive issues, describe how a developer would locally reproduce or observe the issue (e.g. opening DevTools).
+- Do not manufacture issues to fill a quota. It is perfectly acceptable to return fewer issues if the site is healthy.
+- If the only findings are low-severity best practices, say so clearly.
 
 Severity levels:
-- critical: App is broken, data loss risk, security vulnerability
-- high: Major feature broken, significant UX problem
-- medium: Feature partially broken, noticeable UX friction
-- low: Minor visual issue, small UX annoyance
-- info: Suggestion or best practice
+- critical: App is broken, data loss risk, actual security vulnerability
+- high: Core feature genuinely broken for an authenticated user
+- medium: Feature works but has notable UX friction (not expected behavior)
+- low: Minor visual issue, accessibility improvement
+- info: Best practice suggestion
 
 Categories:
 - broken-link: Dead links, 404s, navigation failures
-- console-error: JavaScript errors, failed network requests
-- ux-bug: Broken interactions, confusing flows, accessibility issues
-- security: XSS vectors, missing headers, exposed data
-- performance: Slow loads, unoptimized assets
-- functional: Forms not submitting, logic errors"""
+- console-error: JavaScript errors that break functionality
+- ux-bug: Broken interactions, inaccessible elements
+- security: XSS vectors, missing security headers, exposed sensitive data
+- performance: Slow loads, large uncompressed assets
+- functional: Forms not submitting, logic errors in the app itself"""
 
 
 class ScanEvent:
@@ -64,12 +74,15 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
 
     try:
         async with async_playwright() as pw:
-            browser: Browser = await pw.chromium.launch(headless=True)
+            browser = await pw.chromium.launch(
+                headless=False,
+                args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
             context = await browser.new_context(
                 viewport={"width": 1280, "height": 800},
-                user_agent="Checkmate.ai/1.0 QA Bot"
+                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
             )
-            page: Page = await context.new_page()
+            page = await context.new_page()
 
             # Collect console errors
             console_errors = []
@@ -90,6 +103,31 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
             start_time = time.time()
             try:
                 response = await page.goto(url, wait_until="networkidle", timeout=30000)
+                try:
+                    password_locator = page.locator('input[type="password"]')
+                    is_login_page = False
+                    try:
+                        await password_locator.first.wait_for(state="visible", timeout=3000)
+                        is_login_page = True
+                    except Exception:
+                        url_lower = page.url.lower()
+                        if any(k in url_lower for k in ["login", "signin", "accounts", "auth", "oauth"]):
+                            is_login_page = True
+
+                    if is_login_page:
+                        yield ScanEvent("status", {"message": "🔐 Login screen detected! Please log in to continue...", "progress": 20}).to_sse()
+                        # Wait up to 3 minutes, checking every 3 seconds if login resolved
+                        for _ in range(60):
+                            await asyncio.sleep(3)
+                            new_url = page.url.lower()
+                            url_has_login = any(k in new_url for k in ["login", "signin", "accounts", "auth", "oauth"])
+                            pw_count = await password_locator.count()
+                            if not url_has_login and pw_count == 0:
+                                break
+                        yield ScanEvent("status", {"message": "✅ Login processed! Resuming scan...", "progress": 25}).to_sse()
+                        await asyncio.sleep(2)
+                except Exception:
+                    pass
                 load_time = time.time() - start_time
             except Exception as e:
                 yield ScanEvent("error", {"message": f"Failed to load page: {str(e)}"}).to_sse()
@@ -132,6 +170,7 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
                     "description": f"Page returned HTTP {response.status} status code.",
                     "severity": "critical",
                     "category": "broken-link",
+                    "reproduction_steps": f"1. Open a browser\n2. Navigate to {url}\n3. Observe the HTTP {response.status} status in DevTools > Network tab",
                     "url": url
                 })
 
@@ -142,6 +181,7 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
                     "description": f"Page took {load_time:.1f}s to load. Anything over 3s significantly hurts conversion.",
                     "severity": "high" if load_time > 8 else "medium",
                     "category": "performance",
+                    "reproduction_steps": f"1. Open Chrome DevTools > Network tab\n2. Enable 'Disable cache'\n3. Navigate to {url}\n4. Observe total load time: {load_time:.1f}s",
                     "url": url
                 })
 
@@ -165,6 +205,7 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
                     "description": f"Found {len(js_errors)} JS error(s): {'; '.join(e['text'] for e in js_errors[:3])}",
                     "severity": "high",
                     "category": "console-error",
+                    "reproduction_steps": f"1. Open {url} in Chrome\n2. Open DevTools (F12) > Console tab\n3. Observe the following errors: {'; '.join(e['text'] for e in js_errors[:2])}",
                     "url": url
                 })
 
@@ -175,6 +216,7 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
                     "description": f"{len(failed_requests)} request(s) failed: {failed_requests[0]['url'][:100]}...",
                     "severity": "high",
                     "category": "console-error",
+                    "reproduction_steps": f"1. Open {url} in Chrome\n2. Open DevTools (F12) > Network tab\n3. Reload the page\n4. Filter for 'Failed' requests\n5. Check the failed URL: {failed_requests[0]['url'][:80]}",
                     "url": url
                 })
 
@@ -200,13 +242,35 @@ async def quick_scan(url: str) -> AsyncIterator[str]:
                 "inputs_count": interactive.get("inputs", 0),
                 "console_errors_count": len(js_errors),
                 "failed_requests_count": len(failed_requests),
-                "screenshot_b64": screenshot_b64
+                "screenshot_b64": screenshot_b64,
+                "is_social_platform": any(k in page_url for k in ["instagram", "youtube", "tiktok", "twitter", "x.com", "facebook", "linkedin"]),
+                "is_ecommerce": any(k in page_url for k in ["amazon", "shop", "store", "checkout", "shopify", "cart", "buy"]),
+                "is_authenticated": not any(k in page_url.lower() for k in ["login", "signin", "accounts/login", "auth"]),
             }
 
+            # Smart-filter false-positive issues based on context
+            filtered_issues = []
+            for issue in issues:
+                # Skip "slow page load" for social/streaming platforms — they are CDN-heavy by design
+                if issue.get("category") == "performance" and page_data["is_social_platform"]:
+                    continue
+                # Skip alt text issues on social platforms — user-generated content won't have alt text
+                if "Alt Text" in issue.get("title", "") and page_data["is_social_platform"]:
+                    continue
+                # Skip failed network requests that are 3rd-party tracking/analytics
+                if issue.get("title", "").startswith("Failed Network Requests") and page_data["is_social_platform"]:
+                    continue
+                filtered_issues.append(issue)
+            issues = filtered_issues
+
+            await context.close()
             await browser.close()
 
     except Exception as e:
-        yield ScanEvent("error", {"message": f"Browser error: {str(e)}"}).to_sse()
+        import traceback
+        err_detail = traceback.format_exc()
+        print(f"[Checkmate] Browser error:\n{err_detail}")
+        yield ScanEvent("error", {"message": f"Browser error: {str(e) or type(e).__name__}"}).to_sse()
         return
 
     yield ScanEvent("status", {"message": "🤖 Claude is analyzing your app...", "progress": 55}).to_sse()
@@ -249,9 +313,13 @@ async def deep_scan(
     all_issues = []
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(
+            headless=False,
+            args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
         context = await browser.new_context(
             viewport={"width": 1280, "height": 800},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         )
         page = await context.new_page()
 
@@ -271,6 +339,7 @@ async def deep_scan(
                 "issues_found": len(scenario_issues)
             }).to_sse()
 
+        await context.close()
         await browser.close()
 
     yield ScanEvent("status", {"message": "🔍 Claude is reviewing findings...", "progress": 85}).to_sse()
@@ -305,25 +374,32 @@ async def _claude_analyze_quick(url: str, page_data: dict, existing_issues: list
         "existing_issues_found": len(existing_issues)
     }
 
-    prompt = f"""Analyze this web page data and identify any additional quality issues not already captured. YOU MUST RETURN AT LEAST 2 ISSUES, prioritizing standard web best practices (SEO, contrast, mobile tap targets) if the page looks otherwise healthy.
+    prompt = f"""Analyze this web page data and identify any REAL, GENUINE bugs or issues — not expected platform behaviors.
 
 Page Data:
 {json.dumps(page_summary, indent=2)}
 
 Already captured issues: {[i['title'] for i in existing_issues]}
 
-Return a JSON array of additional issues you can infer from this data. Each issue MUST follow this format exactly:
+CONTEXT-SPECIFIC RULES (very important):
+- If the URL contains 'instagram', 'youtube', 'tiktok', 'twitter', 'x.com': focus only on broken UI features in the authenticated feed. Ignore login pages, notification popups, cookie banners.
+- If the URL contains 'shop', 'store', 'amazon', 'checkout': focus on broken filters, missing product info, broken cart logic. Do NOT flag "checkout requires login" as a bug.
+- Console errors on 3rd-party URLs (analytics, tracking, ads) are NOT bugs in the site being tested.
+- "Slow page load" on media-heavy social platforms is NOT a bug — it's expected.
+- Do not manufacture issues to meet a quota. Return an empty array [] if you find no genuine issues beyond what's already captured.
+
+Return a JSON array of real issues. Each issue MUST follow this exact format:
 {{
   "title": "Short issue title",
-  "description": "Clear explanation of the problem and why it matters",
+  "description": "Clear explanation of the defect and why it's a genuine bug, not expected behavior",
   "severity": "critical|high|medium|low|info",
   "category": "broken-link|console-error|ux-bug|security|performance|functional",
-  "reproduction_steps": "Step by step how to reproduce (OMIT this field entirely for non-user-reproducible issues like background network failures, internal 500s without user action, or console errors)",
-  "suggested_fix_code": "\\n// Example code snippet to fix the issue\\n// Can be HTML, CSS, or JS\\n",
+  "reproduction_steps": "REQUIRED for every issue. Step-by-step to reproduce or observe. For background issues, describe how a developer would observe it (e.g. via DevTools).",
+  "suggested_fix_code": "Exact code snippet to fix the issue",
   "url": "{url}"
 }}
 
-Focus on: security headers, SEO basics, form UX patterns, missing meta tags, accessibility gaps.
+Focus only on: genuine security headers missing, broken navigation, real accessibility failures (not on UGC images), missing canonical tags, actual form submission failures.
 Return ONLY the JSON array, no other text."""
 
     try:
@@ -419,6 +495,28 @@ async def _execute_scenario(page: Page, base_url: str, scenario: dict) -> list:
             if action == "navigate":
                 nav_url = target if target.startswith("http") else base_url
                 await page.goto(nav_url, wait_until="domcontentloaded", timeout=15000)
+                try:
+                    password_locator = page.locator('input[type="password"]')
+                    is_login_page = False
+                    try:
+                        await password_locator.first.wait_for(state="visible", timeout=3000)
+                        is_login_page = True
+                    except Exception:
+                        url_lower = page.url.lower()
+                        if any(k in url_lower for k in ["login", "signin", "accounts", "auth", "oauth"]):
+                            is_login_page = True
+
+                    if is_login_page:
+                        for _ in range(60):
+                            await asyncio.sleep(3)
+                            new_url = page.url.lower()
+                            url_has_login = any(k in new_url for k in ["login", "signin", "accounts", "auth", "oauth"])
+                            pw_count = await password_locator.count()
+                            if not url_has_login and pw_count == 0:
+                                break
+                        await asyncio.sleep(2)
+                except Exception:
+                    pass
                 step_log.append(f"Navigated to {nav_url}")
 
             elif action == "click":

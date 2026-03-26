@@ -1,0 +1,1373 @@
+/**
+ * Fedna AI Web Widget - v3
+ *
+ * Light-themed chat widget with smooth animations and micro-interactions.
+ * No OTP required - start chatting immediately with name, phone, and message.
+ */
+
+(function() {
+  'use strict';
+
+  // Configuration
+  const CONFIG = {
+    apiUrl: window.FednaConfig?.apiUrl || 'http://localhost:8000',
+    widgetId: window.FednaConfig?.widgetId || null,
+    orgId: window.FednaConfig?.orgId || null,
+    primaryColor: window.FednaConfig?.primaryColor || '#5227FF',
+    position: window.FednaConfig?.position || 'bottom-right',
+    greeting: window.FednaConfig?.greeting || 'Hi! How can we help?',
+  };
+
+  // Scope storage keys by widgetId or orgId to prevent conflicts
+  const storagePrefix = CONFIG.widgetId
+    ? 'fedna_w_' + CONFIG.widgetId
+    : 'fedna_o_' + (CONFIG.orgId || 'default');
+
+  const STORAGE_KEYS = {
+    SESSION_TOKEN: storagePrefix + '_session_token',
+    CONVERSATION_ID: storagePrefix + '_conversation_id',
+    CUSTOMER_ID: storagePrefix + '_customer_id',
+  };
+
+  // Widget state
+  const state = {
+    isOpen: false,
+    isAuthenticated: false,
+    currentScreen: 'welcome',
+    conversationId: null,
+    customerId: null,
+    messages: [],
+    sessionToken: null,
+    lastActivity: Date.now(),
+  };
+
+  // Heartbeat and timeout settings
+  const HEARTBEAT_INTERVAL = 30000;
+  const INACTIVITY_TIMEOUT = 15 * 60 * 1000;
+  let heartbeatTimer = null;
+  let inactivityTimer = null;
+
+  // --- Color helpers ---
+  function hexToRgb(hex) {
+    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+    return result ? {
+      r: parseInt(result[1], 16),
+      g: parseInt(result[2], 16),
+      b: parseInt(result[3], 16),
+    } : { r: 82, g: 39, b: 255 };
+  }
+
+  function darkenHex(hex, amount) {
+    const rgb = hexToRgb(hex);
+    const r = Math.max(0, rgb.r - amount);
+    const g = Math.max(0, rgb.g - amount);
+    const b = Math.max(0, rgb.b - amount);
+    return '#' + [r, g, b].map(x => x.toString(16).padStart(2, '0')).join('');
+  }
+
+  // Check for existing session on load
+  function checkExistingSession() {
+    const token = localStorage.getItem(STORAGE_KEYS.SESSION_TOKEN);
+    const conversationId = localStorage.getItem(STORAGE_KEYS.CONVERSATION_ID);
+    const customerId = localStorage.getItem(STORAGE_KEYS.CUSTOMER_ID);
+
+    if (token && conversationId && customerId) {
+      state.sessionToken = token;
+      state.conversationId = conversationId;
+      state.customerId = customerId;
+      state.isAuthenticated = true;
+      state.currentScreen = 'chat';
+      return true;
+    }
+    return false;
+  }
+
+  // API Helpers
+  async function apiRequest(endpoint, options = {}) {
+    const headers = {
+      'Content-Type': 'application/json',
+      ...options.headers,
+    };
+
+    if (state.sessionToken) {
+      headers['Authorization'] = 'Bearer ' + state.sessionToken;
+    }
+
+    const response = await fetch(CONFIG.apiUrl + endpoint, {
+      ...options,
+      headers,
+    });
+
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({ detail: 'Request failed' }));
+      throw new Error(error.detail || 'Request failed');
+    }
+
+    return response.json();
+  }
+
+  // Chat Functions
+  async function initiateChat(name, phoneNumber, initialMessage) {
+    try {
+      const body = {
+        name: name.trim(),
+        phone_number: phoneNumber.trim(),
+        initial_message: initialMessage.trim(),
+        page_url: window.location.href,
+      };
+      if (CONFIG.widgetId) {
+        body.widget_id = CONFIG.widgetId;
+      } else {
+        body.org_id = CONFIG.orgId;
+      }
+
+      const response = await apiRequest('/api/v1/widget/initiate', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+
+      state.sessionToken = response.session_token;
+      state.conversationId = response.conversation_id;
+      state.customerId = response.customer_id;
+      state.isAuthenticated = true;
+
+      localStorage.setItem(STORAGE_KEYS.SESSION_TOKEN, response.session_token);
+      localStorage.setItem(STORAGE_KEYS.CONVERSATION_ID, response.conversation_id);
+      localStorage.setItem(STORAGE_KEYS.CUSTOMER_ID, response.customer_id);
+
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  }
+
+  async function sendMessage(content) {
+    try {
+      await apiRequest('/api/v1/widget/send-message', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: state.conversationId,
+          content: content,
+        }),
+      });
+      resetInactivityTimer();
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  }
+
+  async function loadMessages() {
+    try {
+      const response = await apiRequest('/api/v1/widget/messages/' + state.conversationId);
+      state.messages = response.messages || [];
+      return { success: true };
+    } catch (error) {
+      return { success: false, error: error.message };
+    }
+  }
+
+  async function sendHeartbeat() {
+    if (!state.isAuthenticated || !state.conversationId) return;
+
+    try {
+      await apiRequest('/api/v1/widget/heartbeat', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: state.conversationId,
+        }),
+      });
+    } catch (error) {
+      console.error('Heartbeat failed:', error);
+    }
+  }
+
+  async function disconnectSession() {
+    if (!state.isAuthenticated) return;
+
+    try {
+      await apiRequest('/api/v1/widget/disconnect', {
+        method: 'POST',
+      });
+    } catch (error) {
+      console.error('Disconnect failed:', error);
+    }
+  }
+
+  // Session Management
+  function startHeartbeat() {
+    if (heartbeatTimer) return;
+
+    heartbeatTimer = setInterval(() => {
+      if (document.visibilityState === 'visible' && state.isAuthenticated) {
+        sendHeartbeat();
+      }
+    }, HEARTBEAT_INTERVAL);
+  }
+
+  function stopHeartbeat() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function resetInactivityTimer() {
+    state.lastActivity = Date.now();
+
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+    }
+
+    inactivityTimer = setTimeout(() => {
+      handleInactivityTimeout();
+    }, INACTIVITY_TIMEOUT);
+  }
+
+  function handleInactivityTimeout() {
+    console.log('Session timed out due to inactivity');
+    disconnectSession();
+    logout();
+  }
+
+  // Page Visibility API
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.isAuthenticated) {
+      resetInactivityTimer();
+    }
+  });
+
+  // Clean disconnect on page unload
+  window.addEventListener('beforeunload', () => {
+    if (state.isAuthenticated && navigator.sendBeacon) {
+      const data = JSON.stringify({ conversation_id: state.conversationId });
+      navigator.sendBeacon(
+        CONFIG.apiUrl + '/api/v1/widget/disconnect',
+        new Blob([data], { type: 'application/json' })
+      );
+    }
+  });
+
+  // Build CSS string — clean selectors, no !important needed inside Shadow DOM
+  function buildStyles() {
+    const pc = CONFIG.primaryColor;
+    const pcRgb = hexToRgb(pc);
+    const pcDark = darkenHex(pc, 30);
+    const posRight = CONFIG.position === 'bottom-right';
+
+    return `
+      /* ---- Reset — block inherited properties from host page ---- */
+      *, *::before, *::after {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        color: #111827;
+        line-height: normal;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-size: 14px;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+        letter-spacing: normal;
+        text-transform: none;
+        text-decoration: none;
+        border: none;
+        outline: none;
+        list-style: none;
+        float: none;
+        background: transparent;
+      }
+
+      /* ---- Keyframes ---- */
+      @keyframes fedna-fade-in-up {
+        from { opacity: 0; transform: translateY(16px) scale(0.96); }
+        to   { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @keyframes fedna-fade-out-down {
+        from { opacity: 1; transform: translateY(0) scale(1); }
+        to   { opacity: 0; transform: translateY(16px) scale(0.96); }
+      }
+      @keyframes fedna-scale-in {
+        from { opacity: 0; transform: scale(0.5); }
+        to   { opacity: 1; transform: scale(1); }
+      }
+      @keyframes fedna-msg-in-right {
+        from { opacity: 0; transform: translateX(20px); }
+        to   { opacity: 1; transform: translateX(0); }
+      }
+      @keyframes fedna-msg-in-left {
+        from { opacity: 0; transform: translateX(-20px); }
+        to   { opacity: 1; transform: translateX(0); }
+      }
+      @keyframes fedna-pulse-ring {
+        0%   { transform: scale(1); opacity: 0.6; }
+        100% { transform: scale(1.8); opacity: 0; }
+      }
+      @keyframes fedna-typing-dot {
+        0%, 60%, 100% { transform: translateY(0); }
+        30% { transform: translateY(-4px); }
+      }
+      @keyframes fedna-spinner {
+        to { transform: rotate(360deg); }
+      }
+
+      /* ---- Host element (the <div> with shadow root) ---- */
+      :host {
+        position: fixed !important;
+        ${posRight ? 'right: 24px !important;' : 'left: 24px !important;'}
+        bottom: 24px !important;
+        z-index: 999999 !important;
+        display: block !important;
+        width: auto !important;
+        height: auto !important;
+        background: transparent !important;
+        border: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+      }
+
+      /* ---- FAB Bubble ---- */
+      #fedna-bubble {
+        width: 60px;
+        height: 60px;
+        border-radius: 50%;
+        background: ${pc};
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border: none;
+        position: relative;
+        padding: 0;
+        margin: 0;
+        box-shadow: 0 4px 14px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.4), 0 1px 3px rgba(0,0,0,0.08);
+        transition: transform 0.3s cubic-bezier(0.34,1.56,0.64,1), box-shadow 0.3s ease;
+        animation: fedna-scale-in 0.4s cubic-bezier(0.34,1.56,0.64,1) both;
+        color: white;
+        overflow: visible;
+      }
+      #fedna-bubble:hover {
+        transform: scale(1.1);
+        box-shadow: 0 8px 24px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.5), 0 2px 6px rgba(0,0,0,0.1);
+      }
+      #fedna-bubble:active {
+        transform: scale(0.95);
+      }
+      /* Pulse ring removed — was retriggering on every toggle */
+      #fedna-bubble.hidden {
+        transform: scale(0);
+        opacity: 0;
+        pointer-events: none;
+        transition: transform 0.25s ease-in, opacity 0.2s ease-in;
+      }
+
+      /* ---- Chat Window ---- */
+      #fedna-window {
+        position: absolute;
+        bottom: 76px;
+        ${posRight ? 'right: 0;' : 'left: 0;'}
+        width: 392px;
+        height: 600px;
+        max-height: calc(100vh - 120px);
+        background: #ffffff;
+        border-radius: 16px;
+        box-shadow: 0 25px 65px rgba(0,0,0,0.12), 0 8px 20px rgba(0,0,0,0.08), 0 0 0 1px rgba(0,0,0,0.04);
+        flex-direction: column;
+        overflow: hidden;
+        display: flex;
+        opacity: 0;
+        transform: translateY(16px) scale(0.96);
+        pointer-events: none;
+      }
+      #fedna-window.open {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+        pointer-events: auto;
+        animation: fedna-fade-in-up 0.35s cubic-bezier(0.34,1.56,0.64,1) both;
+      }
+      #fedna-window.closing {
+        animation: fedna-fade-out-down 0.25s ease-in both;
+        pointer-events: none;
+      }
+
+      /* ---- Header ---- */
+      .fedna-header {
+        background: ${pc};
+        color: white;
+        padding: 18px 20px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        position: relative;
+        overflow: hidden;
+        flex-shrink: 0;
+      }
+      .fedna-header::before {
+        content: '';
+        position: absolute;
+        top: 0; left: 0; right: 0; bottom: 0;
+        background: linear-gradient(135deg, rgba(255,255,255,0.1) 0%, transparent 50%, rgba(0,0,0,0.05) 100%);
+        pointer-events: none;
+      }
+      .fedna-header-info {
+        position: relative;
+        z-index: 1;
+      }
+      .fedna-header-info h3 {
+        margin: 0;
+        padding: 0;
+        font-size: 17px;
+        font-weight: 700;
+        color: white;
+        letter-spacing: -0.01em;
+        line-height: 1.3;
+      }
+      .fedna-header-status {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 4px;
+      }
+      .fedna-status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #4ade80;
+        animation: fedna-typing-dot 1.4s ease-in-out infinite;
+        flex-shrink: 0;
+      }
+      .fedna-header-status p {
+        margin: 0;
+        padding: 0;
+        font-size: 12px;
+        opacity: 0.9;
+        font-weight: 400;
+        color: white;
+        line-height: 1.4;
+      }
+      .fedna-header-actions {
+        display: flex;
+        gap: 4px;
+        position: relative;
+        z-index: 1;
+      }
+      .fedna-header-btn {
+        background: rgba(255,255,255,0.12);
+        border: none;
+        color: white;
+        cursor: pointer;
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        margin: 0;
+        transition: background 0.2s ease, transform 0.15s ease;
+      }
+      .fedna-header-btn:hover {
+        background: rgba(255,255,255,0.25);
+        transform: scale(1.05);
+      }
+      .fedna-header-btn:active {
+        transform: scale(0.95);
+      }
+
+      /* ---- Content ---- */
+      .fedna-content {
+        flex: 1;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        background: #ffffff;
+        min-height: 0;
+      }
+
+      /* ---- Welcome Screen ---- */
+      .fedna-screen {
+        padding: 28px 24px 24px;
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        overflow-y: auto;
+        background: #ffffff;
+      }
+      .fedna-screen-header {
+        text-align: center;
+        margin-bottom: 28px;
+      }
+      .fedna-icon {
+        width: 72px;
+        height: 72px;
+        background: rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.08);
+        border-radius: 50%;
+        margin: 0 auto 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: transform 0.3s ease;
+      }
+      .fedna-icon:hover {
+        transform: scale(1.05);
+      }
+      .fedna-screen-header h2 {
+        margin: 0 0 6px 0;
+        padding: 0;
+        font-size: 22px;
+        font-weight: 700;
+        color: #111827;
+        letter-spacing: -0.02em;
+        line-height: 1.3;
+      }
+      .fedna-screen-header p {
+        margin: 0;
+        padding: 0;
+        color: #6b7280;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      .fedna-field {
+        margin-bottom: 16px;
+      }
+      .fedna-field label {
+        display: block;
+        margin-bottom: 6px;
+        padding: 0;
+        font-size: 13px;
+        color: #374151;
+        font-weight: 600;
+        line-height: 1.4;
+      }
+      .fedna-input,
+      .fedna-textarea {
+        width: 100%;
+        padding: 11px 14px;
+        border: 1.5px solid #e5e7eb;
+        border-radius: 10px;
+        font-size: 14px;
+        background: #ffffff;
+        color: #111827;
+        outline: none;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        line-height: 1.5;
+        appearance: none;
+        -webkit-appearance: none;
+        box-shadow: none;
+      }
+      .fedna-input::placeholder,
+      .fedna-textarea::placeholder {
+        color: #9ca3af;
+      }
+      .fedna-input:focus,
+      .fedna-textarea:focus {
+        border-color: ${pc};
+        box-shadow: 0 0 0 3px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.12);
+      }
+      .fedna-textarea {
+        resize: vertical;
+        min-height: 72px;
+        font-family: inherit;
+      }
+      .fedna-error {
+        display: none;
+        padding: 10px 14px;
+        background: #fef2f2;
+        border: 1px solid #fecaca;
+        border-radius: 10px;
+        color: #dc2626;
+        font-size: 13px;
+        margin-bottom: 16px;
+        animation: fedna-msg-in-left 0.3s ease both;
+      }
+      .fedna-error.show {
+        display: block;
+      }
+      .fedna-btn {
+        width: 100%;
+        padding: 14px 20px;
+        min-height: 48px;
+        background: ${pc};
+        color: white;
+        border: none;
+        border-radius: 10px;
+        font-size: 15px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.2s ease;
+        box-shadow: 0 2px 8px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.3);
+        position: relative;
+        overflow: visible;
+        text-align: center;
+        line-height: 1.4;
+        white-space: nowrap;
+      }
+      .fedna-btn:hover {
+        background: ${pcDark};
+        box-shadow: 0 4px 14px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.4);
+        transform: translateY(-1px);
+      }
+      .fedna-btn:active {
+        transform: translateY(0);
+        box-shadow: 0 1px 4px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.25);
+      }
+      .fedna-btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+        transform: none;
+        box-shadow: none;
+      }
+      .fedna-btn .fedna-btn-spinner {
+        display: inline-block;
+        width: 16px;
+        height: 16px;
+        border: 2px solid rgba(255,255,255,0.3);
+        border-top-color: white;
+        border-radius: 50%;
+        animation: fedna-spinner 0.6s linear infinite;
+        vertical-align: middle;
+        margin-right: 8px;
+        padding: 0;
+        background: transparent;
+      }
+      .fedna-hint {
+        margin-top: 16px;
+        font-size: 12px;
+        color: #9ca3af;
+        text-align: center;
+        line-height: 1.5;
+      }
+
+      /* ---- Chat Messages Area ---- */
+      .fedna-messages {
+        flex: 1;
+        overflow-y: auto;
+        overflow-x: hidden;
+        padding: 16px;
+        background: #f9fafb;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        scroll-behavior: smooth;
+        min-height: 0;
+      }
+      .fedna-messages::-webkit-scrollbar { width: 5px; }
+      .fedna-messages::-webkit-scrollbar-track { background: transparent; }
+      .fedna-messages::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 10px; }
+      .fedna-messages::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+
+      /* ---- Message Bubbles ---- */
+      .fedna-message {
+        display: flex;
+      }
+      .fedna-message.user {
+        justify-content: flex-end;
+      }
+      .fedna-message.agent,
+      .fedna-message.ai {
+        justify-content: flex-start;
+      }
+      /* Animate only newly added messages */
+      .fedna-message.new-msg {
+        animation-duration: 0.3s;
+        animation-fill-mode: both;
+        animation-timing-function: ease-out;
+      }
+      .fedna-message.new-msg.user {
+        animation-name: fedna-msg-in-right;
+      }
+      .fedna-message.new-msg.agent,
+      .fedna-message.new-msg.ai {
+        animation-name: fedna-msg-in-left;
+      }
+      .fedna-bubble-msg {
+        max-width: 78%;
+        padding: 10px 14px;
+        font-size: 14px;
+        line-height: 1.5;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+        position: relative;
+      }
+      .fedna-message.user .fedna-bubble-msg {
+        background: ${pc};
+        color: white;
+        border-radius: 16px 16px 4px 16px;
+        box-shadow: 0 1px 3px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.2);
+      }
+      .fedna-message.agent .fedna-bubble-msg,
+      .fedna-message.ai .fedna-bubble-msg {
+        background: #f0f1f3;
+        color: #1f2937 !important;
+        border: 1px solid #e5e7eb;
+        border-radius: 16px 16px 16px 4px;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+      }
+      .fedna-msg-time {
+        font-size: 11px;
+        margin-top: 4px;
+        opacity: 0.6;
+      }
+      .fedna-message.user .fedna-msg-time {
+        text-align: right;
+      }
+      .fedna-empty {
+        text-align: center;
+        color: #9ca3af;
+        padding: 48px 20px;
+        font-size: 14px;
+      }
+      .fedna-empty svg {
+        margin-bottom: 12px;
+        opacity: 0.4;
+      }
+
+      /* ---- Typing Indicator ---- */
+      .fedna-typing {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 12px 16px;
+      }
+      .fedna-typing-dot-anim {
+        width: 7px;
+        height: 7px;
+        background: #9ca3af;
+        border-radius: 50%;
+        animation: fedna-typing-dot 1.4s ease-in-out infinite;
+      }
+      .fedna-typing-dot-anim:nth-child(2) { animation-delay: 0.15s; }
+      .fedna-typing-dot-anim:nth-child(3) { animation-delay: 0.3s; }
+
+      /* ---- Input Area ---- */
+      .fedna-input-area {
+        padding: 14px 16px;
+        border-top: 1px solid #f3f4f6;
+        background: #ffffff;
+        flex-shrink: 0;
+      }
+      .fedna-input-row {
+        display: flex;
+        gap: 8px;
+        align-items: flex-end;
+      }
+      .fedna-msg-input {
+        flex: 1;
+        padding: 10px 16px;
+        border: 1.5px solid #e5e7eb;
+        border-radius: 24px;
+        font-size: 14px;
+        background: #f9fafb;
+        color: #111827;
+        outline: none;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+        line-height: 1.4;
+        appearance: none;
+        -webkit-appearance: none;
+        box-shadow: none;
+      }
+      .fedna-msg-input::placeholder {
+        color: #9ca3af;
+      }
+      .fedna-msg-input:focus {
+        border-color: ${pc};
+        box-shadow: 0 0 0 3px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.1);
+        background: #ffffff;
+      }
+      .fedna-send {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        border-radius: 50%;
+        background: ${pc};
+        border: none;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        transition: all 0.2s ease;
+        box-shadow: 0 2px 6px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.3);
+      }
+      .fedna-send:hover {
+        background: ${pcDark};
+        transform: scale(1.05);
+        box-shadow: 0 3px 10px rgba(${pcRgb.r},${pcRgb.g},${pcRgb.b},0.4);
+      }
+      .fedna-send:active {
+        transform: scale(0.95);
+      }
+      .fedna-send:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+        transform: none;
+        box-shadow: none;
+      }
+
+      /* ---- Powered By ---- */
+      .fedna-powered {
+        text-align: center;
+        padding: 6px;
+        font-size: 10px;
+        color: #d1d5db;
+        background: #ffffff;
+        border-top: 1px solid #f3f4f6;
+        flex-shrink: 0;
+      }
+      .fedna-powered a {
+        color: #9ca3af;
+        text-decoration: none;
+        font-weight: 500;
+      }
+      .fedna-powered a:hover {
+        color: ${pc};
+      }
+
+      /* ---- Responsive: full-screen on mobile ---- */
+      @media (max-width: 480px) {
+        /* When window is open, host becomes full-screen overlay */
+        :host(.mobile-open) {
+          top: 0 !important;
+          left: 0 !important;
+          right: 0 !important;
+          bottom: 0 !important;
+          width: 100vw !important;
+          height: 100vh !important;
+          height: 100dvh !important;
+        }
+        :host(.mobile-open) #fedna-bubble {
+          display: none !important;
+        }
+        :host(.mobile-open) #fedna-window {
+          position: absolute !important;
+          top: 0 !important;
+          left: 0 !important;
+          right: 0 !important;
+          bottom: 0 !important;
+          width: 100% !important;
+          height: 100% !important;
+          max-height: none !important;
+          border-radius: 0 !important;
+          box-shadow: none !important;
+        }
+        /* Override open animation on mobile — just show it */
+        :host(.mobile-open) #fedna-window.open {
+          animation: none !important;
+          transform: none !important;
+        }
+      }
+    `;
+  }
+
+  // Create inner HTML for the shadow root
+  function createWidgetHTML(css) {
+    return `
+      <style>${css}</style>
+      <button id="fedna-bubble" aria-label="Open chat">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          <circle cx="8" cy="10" r="0.5" fill="white" stroke="none"></circle>
+          <circle cx="12" cy="10" r="0.5" fill="white" stroke="none"></circle>
+          <circle cx="16" cy="10" r="0.5" fill="white" stroke="none"></circle>
+        </svg>
+      </button>
+      <div id="fedna-window">
+        <div class="fedna-header">
+          <div class="fedna-header-info">
+            <h3>Chat with us</h3>
+            <div class="fedna-header-status">
+              <div class="fedna-status-dot"></div>
+              <p>${escapeHtml(CONFIG.greeting)}</p>
+            </div>
+          </div>
+          <div class="fedna-header-actions">
+            <button id="fedna-close" class="fedna-header-btn" aria-label="Close chat">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="fedna-content" class="fedna-content"></div>
+        <div class="fedna-powered">Powered by <a href="https://fedna.ai" target="_blank" rel="noopener">Fedna AI</a></div>
+      </div>
+    `;
+  }
+
+  function renderWelcomeScreen() {
+    return `
+      <div class="fedna-screen">
+        <div class="fedna-screen-header">
+          <div class="fedna-icon">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="${CONFIG.primaryColor}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            </svg>
+          </div>
+          <h2>Welcome!</h2>
+          <p>Start a conversation with us. We typically reply instantly.</p>
+        </div>
+        <div class="fedna-field">
+          <label>Your Name</label>
+          <input id="fedna-name-input" class="fedna-input" type="text" placeholder="John Doe" autocomplete="name" />
+        </div>
+        <div class="fedna-field">
+          <label>Phone Number</label>
+          <input id="fedna-phone-input" class="fedna-input" type="tel" placeholder="+1 (555) 123-4567" autocomplete="tel" />
+        </div>
+        <div class="fedna-field">
+          <label>Your Message</label>
+          <textarea id="fedna-message-input" class="fedna-textarea" placeholder="How can we help you today?"></textarea>
+        </div>
+        <div id="fedna-welcome-error" class="fedna-error"></div>
+        <button id="fedna-start-chat-btn" class="fedna-btn">Start Chat</button>
+        <p class="fedna-hint">We'll connect you with our team right away</p>
+      </div>
+    `;
+  }
+
+  function renderChatScreen() {
+    // Messages container is rendered empty — updateChatMessages() fills it
+    return `
+      <div class="fedna-messages" id="fedna-messages">
+      </div>
+      <div class="fedna-input-area">
+        <div class="fedna-input-row">
+          <input id="fedna-message-input" class="fedna-msg-input" type="text" placeholder="Type your message..." />
+          <button id="fedna-send-btn" class="fedna-send" aria-label="Send message">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  function formatMessageTime(timestamp) {
+    const date = new Date(timestamp);
+    const now = new Date();
+    const diff = now - date;
+
+    if (diff < 60000) return 'Just now';
+    if (diff < 3600000) return Math.floor(diff / 60000) + 'm ago';
+    if (diff < 86400000) return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleDateString();
+  }
+
+  // Screen Management
+  function showScreen(screen) {
+    state.currentScreen = screen;
+    const content = $('#fedna-content');
+
+    if (screen === 'welcome') {
+      content.innerHTML = renderWelcomeScreen();
+      attachWelcomeListeners();
+    } else if (screen === 'chat') {
+      content.innerHTML = renderChatScreen();
+      renderedIds.clear();
+      updateChatMessages();
+      attachChatListeners();
+      // Scroll to bottom immediately (no smooth on first load)
+      const m = $('#fedna-messages');
+      if (m) m.scrollTop = m.scrollHeight;
+      startMessagePolling();
+      startHeartbeat();
+      resetInactivityTimer();
+    }
+  }
+
+  function scrollToBottom(smooth) {
+    const messagesEl = $('#fedna-messages');
+    if (messagesEl) {
+      if (smooth !== false) {
+        messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
+      } else {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+    }
+  }
+
+  // Event Listeners
+  function attachWelcomeListeners() {
+    const nameInput = $('#fedna-name-input');
+    const phoneInput = $('#fedna-phone-input');
+    const messageInput = $('#fedna-message-input');
+    const button = $('#fedna-start-chat-btn');
+    const errorDiv = $('#fedna-welcome-error');
+
+    function handleSubmit() {
+      const name = nameInput.value.trim();
+      const phone = phoneInput.value.trim();
+      const message = messageInput.value.trim();
+
+      if (!name) {
+        errorDiv.textContent = 'Please enter your name';
+        errorDiv.classList.add('show');
+        nameInput.focus();
+        return;
+      }
+
+      if (!phone) {
+        errorDiv.textContent = 'Please enter your phone number';
+        errorDiv.classList.add('show');
+        phoneInput.focus();
+        return;
+      }
+
+      if (!message) {
+        errorDiv.textContent = 'Please enter a message';
+        errorDiv.classList.add('show');
+        messageInput.focus();
+        return;
+      }
+
+      button.disabled = true;
+      button.innerHTML = '<span class="fedna-btn-spinner"></span>Starting chat...';
+      errorDiv.classList.remove('show');
+
+      initiateChat(name, phone, message).then(result => {
+        if (result.success) {
+          loadMessages().then(() => {
+            showScreen('chat');
+          });
+        } else {
+          errorDiv.textContent = result.error || 'Failed to start chat. Please try again.';
+          errorDiv.classList.add('show');
+          button.disabled = false;
+          button.textContent = 'Start Chat';
+        }
+      });
+    }
+
+    button.addEventListener('click', handleSubmit);
+
+    [nameInput, phoneInput, messageInput].forEach(input => {
+      input.addEventListener('keypress', e => {
+        if (e.key === 'Enter' && input.tagName !== 'TEXTAREA') {
+          handleSubmit();
+        }
+      });
+    });
+
+    setTimeout(() => nameInput.focus(), 150);
+  }
+
+  function attachChatListeners() {
+    const input = $('#fedna-message-input');
+    const sendBtn = $('#fedna-send-btn');
+
+    function handleSend() {
+      const content = input.value.trim();
+      if (!content) return;
+
+      const tempMsg = {
+        id: Date.now(),
+        content: content,
+        sender: 'user',
+        direction: 'inbound',
+        created_at: new Date().toISOString(),
+      };
+      state.messages.push(tempMsg);
+
+      input.value = '';
+      updateChatMessages();
+      scrollToBottom(true);
+
+      // Register temp msg so the poll can swap temp ID → real UUID silently
+      pendingTempMessages.set(tempMsg.content, String(tempMsg.id));
+
+      sendMessage(content).then(result => {
+        if (!result.success) {
+          // Remove temp message on failure
+          state.messages = state.messages.filter(m => m.id !== tempMsg.id);
+          pendingTempMessages.delete(tempMsg.content);
+          renderedIds.clear();
+          updateChatMessages();
+        }
+        // On success: do nothing — temp message stays visible.
+        // Next poll fetches real messages. updateChatMessages() will
+        // detect the real UUID via pendingTempMessages and swap it in
+        // without triggering a re-render or animation.
+      });
+    }
+
+    sendBtn.addEventListener('click', handleSend);
+    input.addEventListener('keypress', e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        handleSend();
+      }
+    });
+
+    // Track user activity
+    input.addEventListener('input', () => resetInactivityTimer());
+    input.addEventListener('focus', () => resetInactivityTimer());
+
+    setTimeout(() => input.focus(), 150);
+  }
+
+  // Track which message IDs have been rendered (to avoid re-animating)
+  let renderedIds = new Set();
+  // Pending temp messages: map of content → temp ID (for temp→real swap)
+  let pendingTempMessages = new Map(); // content string → temp ID string
+
+  function updateChatMessages() {
+    const messagesContainer = $('#fedna-messages');
+    if (!messagesContainer) return;
+
+    if (state.messages.length === 0) {
+      messagesContainer.innerHTML = `
+        <div class="fedna-empty">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#9ca3af" stroke-width="1.5" stroke-linecap="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <div>No messages yet</div>
+        </div>
+      `;
+      renderedIds.clear();
+      pendingTempMessages.clear();
+      return;
+    }
+
+    // Before building HTML, resolve any temp→real ID swaps.
+    // If a message has a new UUID ID but its content matches a pending temp,
+    // adopt the new ID into renderedIds so it's not treated as "new".
+    for (const msg of state.messages) {
+      const msgId = String(msg.id);
+      if (!renderedIds.has(msgId) && msg.sender === 'user') {
+        const tempId = pendingTempMessages.get(msg.content);
+        if (tempId && renderedIds.has(tempId)) {
+          // Swap: remove temp ID, add real UUID
+          renderedIds.delete(tempId);
+          renderedIds.add(msgId);
+          pendingTempMessages.delete(msg.content);
+        }
+      }
+    }
+
+    // Build full HTML — animate only messages not previously rendered
+    let html = '';
+    let hasNewMessages = false;
+    const newRenderedIds = new Set();
+
+    for (const msg of state.messages) {
+      const msgId = String(msg.id);
+      const isNew = !renderedIds.has(msgId);
+      if (isNew) hasNewMessages = true;
+      const isUser = msg.sender === 'user';
+      const senderClass = isUser ? 'user' : msg.sender;
+      const animClass = isNew ? ' new-msg' : '';
+      html += `
+        <div class="fedna-message ${senderClass}${animClass}">
+          <div class="fedna-bubble-msg">
+            ${escapeHtml(msg.content)}
+            <div class="fedna-msg-time">${formatMessageTime(msg.created_at)}</div>
+          </div>
+        </div>
+      `;
+      newRenderedIds.add(msgId);
+    }
+
+    // Only update DOM if there are genuinely new messages
+    if (hasNewMessages || renderedIds.size === 0) {
+      messagesContainer.innerHTML = html;
+      renderedIds = newRenderedIds;
+      scrollToBottom(hasNewMessages);
+    } else {
+      // No new messages — just sync the ID set (temp IDs may have been swapped out)
+      renderedIds = newRenderedIds;
+    }
+  }
+
+  // Message Polling
+  let pollingInterval = null;
+
+  function createPollingInterval() {
+    return setInterval(() => {
+      if (state.currentScreen === 'chat' && state.isAuthenticated) {
+        loadMessages().then(result => {
+          if (result.success) {
+            updateChatMessages();
+          }
+        });
+      }
+    }, 3000);
+  }
+
+  function startMessagePolling() {
+    if (pollingInterval) return;
+    pollingInterval = createPollingInterval();
+  }
+
+  function stopMessagePolling() {
+    if (pollingInterval) {
+      clearInterval(pollingInterval);
+      pollingInterval = null;
+    }
+  }
+
+  // Reset polling timer — call after manual fetch to avoid double-fetching
+  function resetPollingTimer() {
+    if (pollingInterval) {
+      clearInterval(pollingInterval);
+      pollingInterval = createPollingInterval();
+    }
+  }
+
+  // Check if mobile viewport
+  function isMobile() {
+    return window.innerWidth <= 480;
+  }
+
+  // Widget Toggle
+  function toggleWidget() {
+    const bubble = $('#fedna-bubble');
+    const windowEl = $('#fedna-window');
+    const host = shadowRoot ? shadowRoot.host : null;
+
+    if (!state.isOpen) {
+      // Open
+      state.isOpen = true;
+      bubble.classList.add('hidden');
+      windowEl.classList.remove('closing');
+      windowEl.classList.add('open');
+
+      // On mobile, make host full-screen
+      if (isMobile() && host) {
+        host.classList.add('mobile-open');
+      }
+
+      if (state.isAuthenticated) {
+        showScreen('chat');
+      } else {
+        showScreen('welcome');
+      }
+    } else {
+      // Close
+      state.isOpen = false;
+
+      // On mobile, remove full-screen immediately
+      if (host) {
+        host.classList.remove('mobile-open');
+      }
+
+      windowEl.classList.add('closing');
+      windowEl.classList.remove('open');
+      stopMessagePolling();
+      stopHeartbeat();
+
+      // Wait for close animation to finish, then show bubble
+      setTimeout(() => {
+        windowEl.classList.remove('closing');
+        bubble.classList.remove('hidden');
+      }, 250);
+    }
+  }
+
+  // Logout function
+  function logout() {
+    localStorage.removeItem(STORAGE_KEYS.SESSION_TOKEN);
+    localStorage.removeItem(STORAGE_KEYS.CONVERSATION_ID);
+    localStorage.removeItem(STORAGE_KEYS.CUSTOMER_ID);
+    state.isAuthenticated = false;
+    state.sessionToken = null;
+    state.conversationId = null;
+    state.customerId = null;
+    state.messages = [];
+    stopMessagePolling();
+    stopHeartbeat();
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+    }
+    if (state.isOpen) {
+      showScreen('welcome');
+    }
+  }
+
+  // Fetch runtime config from server for widgetId-based embeds
+  async function fetchWidgetConfig() {
+    try {
+      const response = await fetch(CONFIG.apiUrl + '/api/v1/widget/config/' + CONFIG.widgetId);
+      if (!response.ok) {
+        if (response.status === 403) {
+          console.error('Fedna Widget: domain not allowed for this widget');
+        } else {
+          console.error('Fedna Widget: failed to load config (' + response.status + ')');
+        }
+        return false;
+      }
+      const data = await response.json();
+      CONFIG.orgId = data.org_id;
+      CONFIG.primaryColor = data.primary_color || CONFIG.primaryColor;
+      CONFIG.position = data.position || CONFIG.position;
+      CONFIG.greeting = data.greeting || CONFIG.greeting;
+      return true;
+    } catch (error) {
+      console.error('Fedna Widget: failed to fetch config', error);
+      return false;
+    }
+  }
+
+  // Shadow root reference — all DOM queries go through this
+  let shadowRoot = null;
+
+  // Helper to query inside shadow DOM instead of document
+  function $(selector) {
+    return shadowRoot ? shadowRoot.querySelector(selector) : null;
+  }
+
+  // Initialize Widget
+  async function initWidget() {
+    // If widgetId is set, fetch config from server first
+    if (CONFIG.widgetId) {
+      const configLoaded = await fetchWidgetConfig();
+      if (!configLoaded) return;
+    } else if (!CONFIG.orgId) {
+      console.error('Fedna Widget: widgetId or orgId not configured');
+      return;
+    }
+
+    checkExistingSession();
+    const css = buildStyles();
+
+    // Create Shadow DOM host element
+    const host = document.createElement('div');
+    host.id = 'fedna-widget-host';
+    document.body.appendChild(host);
+
+    // Attach shadow root — encapsulates all styles
+    shadowRoot = host.attachShadow({ mode: 'open' });
+    shadowRoot.innerHTML = createWidgetHTML(css);
+
+    $('#fedna-bubble').addEventListener('click', toggleWidget);
+    $('#fedna-close').addEventListener('click', toggleWidget);
+
+    console.log('Fedna Widget initialized');
+  }
+
+  // Initialize when DOM is ready
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initWidget);
+  } else {
+    initWidget();
+  }
+
+  // Expose API globally
+  window.Fedna = {
+    logout: logout,
+    open: () => {
+      if (!state.isOpen) toggleWidget();
+    },
+    close: () => {
+      if (state.isOpen) toggleWidget();
+    },
+  };
+
+})();

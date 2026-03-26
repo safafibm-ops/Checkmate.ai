@@ -6,11 +6,6 @@ from contextlib import asynccontextmanager
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-    try:
-        from uvicorn.loops import asyncio as uvicorn_asyncio
-        uvicorn_asyncio.setup = lambda: None
-    except ImportError:
-        pass
 
 from database import init_db
 from routers import auth, scan, projects, test_runs
@@ -54,4 +49,4 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000, loop="asyncio")
