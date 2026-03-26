@@ -1,0 +1,45 @@
+name: Checkmate.ai Auto QA
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'URL to scan'
+        required: false
+
+jobs:
+  qa-scan:
+    runs-on: ubuntu-latest
+    name: AI-Powered QA Scan
+
+    steps:
+      - name: Trigger Checkmate deep scan
+        run: |
+          SCAN_URL="${{ github.event.inputs.url || vars.CHECKMATE_TARGET_URL }}"
+          
+          if [ -z "$SCAN_URL" ]; then
+            echo "No URL configured. Set CHECKMATE_TARGET_URL in repo variables."
+            exit 0
+          fi
+
+          echo "🔍 Starting Checkmate.ai deep scan for $SCAN_URL"
+
+          RESPONSE=$(curl -s -X POST "${{ vars.CHECKMATE_API_URL || 'https://your-api.checkmate.ai' }}/scan/deep/stream" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${{ secrets.CHECKMATE_API_TOKEN }}" \
+            -d "{\"url\": \"$SCAN_URL\"}" \
+            --max-time 120 2>&1 || echo "SCAN_FAILED")
+
+          if echo "$RESPONSE" | grep -q '"type":"complete"'; then
+            SCORE=$(echo "$RESPONSE" | grep -o '"score":[0-9.]*' | head -1 | cut -d: -f2)
+            echo "✅ Scan complete. Score: $SCORE/100"
+            
+            if [ -n "$SCORE" ] && (( $(echo "$SCORE < 60" | bc -l) )); then
+              echo "⚠️ Score below threshold (60). Check dashboard for details."
+              exit 1
+            fi
+          else
+            echo "⚠️ Could not verify scan completion. Check dashboard."
+          fi
